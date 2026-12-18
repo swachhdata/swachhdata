@@ -26,26 +26,34 @@ setuptools.setup(
         'License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)',
         'Operating System :: OS Independent',
         'Programming Language :: Python :: 3',
+        'Programming Language :: Python :: 3.9',
+        'Programming Language :: Python :: 3.10',
+        'Programming Language :: Python :: 3.11',
+        'Programming Language :: Python :: 3.12',
+        'Programming Language :: Python :: 3.13',
+        'Programming Language :: Python :: 3.14',
         'Development Status :: 4 - Beta'
     ],
     packages=setuptools.find_namespace_packages(include=['swachhdata', 'swachhdata.*']),
-    python_requires='>=3.8',
+    python_requires='>=3.9',
     install_requires=[
-        'numpy>=1.19',
-        'pandas>=1.1.4',
-        'tqdm>=4.41.1',
-        'beautifulsoup4>=4.6.3',
-        'lxml>=4.6',
-        'contractions>=0.0.25',
+        # Lower bounds are the oldest versions tested (see ci/requirements-min.txt).
+        # There are no upper bounds: CI tests the latest releases every week.
+        'numpy>=1.21',
+        'pandas>=1.3',
+        'tqdm>=4.62',
+        'beautifulsoup4>=4.9.3',
+        'lxml>=4.6.3',
+        'contractions>=0.1.72',
         'nltk>=3.6.5',
         'spacy>=3.0',
         'num2words>=0.5.10',
-        'emoji>=2.2.0'
+        'emoji>=2.2'
     ],
     extras_require={
         'image': [
-            'opencv-python>=4.1.2.30',
-            'requests>=2.20',
+            'opencv-python>=4.5.1',
+            'requests>=2.25',
         ],
         'test': [
             'pytest>=7',

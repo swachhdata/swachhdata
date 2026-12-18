@@ -10,7 +10,7 @@ def _nltk_has(*paths):
         try:
             nltk.data.find(path)
             return True
-        except LookupError:
+        except (LookupError, OSError):
             continue
     return False
 

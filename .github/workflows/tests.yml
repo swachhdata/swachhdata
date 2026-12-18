@@ -3,27 +3,52 @@ name: tests
 on:
   push:
   pull_request:
+  schedule:
+    # Every Monday: catch breakage from new dependency releases early.
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
 
 jobs:
-  test:
+  latest:
+    name: latest deps / Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13']
+        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
-      - name: Install
+      - name: Install the newest release of every dependency
         run: |
           python -m pip install --upgrade pip
-          pip install -e '.[image,test]' opencv-python-headless
+          pip install --upgrade --upgrade-strategy eager -e '.[image,test]' opencv-python-headless pyarrow
+          pip list
       - name: Download NLP data
         run: |
           python -m spacy download en_core_web_sm
           python -m nltk.downloader stopwords wordnet omw-1.4 punkt punkt_tab averaged_perceptron_tagger averaged_perceptron_tagger_eng
+      - name: Test (deprecation warnings are errors)
+        run: pytest -q -W error::DeprecationWarning -W error::FutureWarning
+
+  minimum:
+    name: minimum deps / Python 3.9
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+      - name: Install the oldest supported version of every dependency
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r ci/requirements-min.txt
+          pip install --no-deps -e .
+          pip install https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.0.0/en_core_web_sm-3.0.0-py3-none-any.whl
+          pip list
+      - name: Download NLTK data
+        run: python -m nltk.downloader stopwords wordnet omw-1.4 punkt averaged_perceptron_tagger
       - name: Test
         run: pytest -q

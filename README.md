@@ -34,6 +34,23 @@ You can install swachhdata using pip:
 pip install swachhdata
 ```
 
+For the image utilities, install the `image` extra:
+
+```
+pip install "swachhdata[image]"
+```
+
+### Supported versions
+
+Swachhdata supports Python 3.9 to 3.14 and is tested against both the oldest
+supported and the latest release of every dependency, for example pandas 1.3 to 3.x,
+numpy 1.21 to 2.x, spaCy 3.0 to 3.8 and NLTK 3.6.5 to 3.10. CI runs every week so
+new releases are tested as they come out. The exact minimum versions are listed in
+`ci/requirements-min.txt`.
+
+spaCy features need the `en_core_web_sm` model (`python -m spacy download en_core_web_sm`).
+NLTK data is downloaded automatically the first time a recast needs it.
+
 ## Usage
 
 To use Swachhdata, import the package in your Python script or Jupyter Notebook:

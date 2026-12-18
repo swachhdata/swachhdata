@@ -99,3 +99,38 @@ class TestProbeStringData:
     def test_other_types_raise(self, bad):
         with pytest.raises(ValueError, match='should be of type str'):
             probe_string_data(['ok', bad])
+
+
+class TestModernStringTypes:
+    """String containers introduced by newer pandas / numpy releases."""
+
+    def test_pandas_string_dtype_with_na(self):
+        series = pd.Series(['a', None], dtype='string')
+        assert probe_string_data(series) == ['a', '']
+
+    def test_pandas_default_inferred_strings(self):
+        # pandas 3 infers its own "str" dtype for text by default.
+        series = pd.Series(['a', None, 'c'])
+        assert probe_string_data(series) == ['a', '', 'c']
+
+    def test_pandas_categorical_strings(self):
+        series = pd.Series(['a', 'b', 'a'], dtype='category')
+        assert probe_string_data(series) == ['a', 'b', 'a']
+
+    def test_pyarrow_backed_strings(self):
+        pytest.importorskip('pyarrow')
+        series = pd.Series(['a', None], dtype='string[pyarrow]')
+        assert probe_string_data(series) == ['a', '']
+
+    def test_numpy_unicode_array(self):
+        assert probe_string_data(np.array(['a', 'b'], dtype='U1')) == ['a', 'b']
+
+    def test_numpy_object_array_with_nan(self):
+        assert probe_string_data(np.array(['a', np.nan], dtype=object)) == ['a', '']
+
+    def test_numpy_string_dtype(self):
+        dtypes = getattr(np, 'dtypes', None)
+        if dtypes is None or not hasattr(dtypes, 'StringDType'):
+            pytest.skip('numpy.dtypes.StringDType needs numpy >= 2.0')
+        arr = np.array(['a', 'bb'], dtype=dtypes.StringDType())
+        assert probe_string_data(arr) == ['a', 'bb']

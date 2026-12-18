@@ -50,7 +50,7 @@ def _ensure_nltk(*resources):
         try:
             nltk.data.find(path)
             return
-        except LookupError:
+        except (LookupError, OSError):  # NLTK < 3.8 can raise OSError here
             pass
 
     for path, package in resources:

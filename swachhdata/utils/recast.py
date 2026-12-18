@@ -29,14 +29,14 @@ def recast_to_list(data):
     
     elif verify_dataframe(data):
         if fetch_num_columns(data) == 1:
-            return data.values.reshape(1, -1).tolist()[0]
+            return data.iloc[:, 0].tolist()
         else:
             raise ValueError(
                     f'Expected 1 column in pandas.core.DataFrame, got {fetch_num_columns(data)}'
                 )
         
     elif verify_series(data):
-        return data.values.tolist()
+        return data.tolist()  # works for every dtype, unlike .values
     
     else:
         raise ValueError(
