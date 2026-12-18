@@ -1,25 +1,124 @@
 import re
-
-from bs4 import BeautifulSoup
+import string
+import unicodedata
+import warnings
+from functools import lru_cache
 from html import unescape
 
 import contractions
-
-import spacy
-import nltk
-nltk.download('popular', quiet=True)
-
-import num2words
-import unicodedata
-import string
-
 import emoji
-from emoji import EMOJI_DATA
-
-from tqdm.auto import tqdm
+import num2words
+from bs4 import BeautifulSoup
 
 from .base import BaseTextRecast
 from ..utils import probe_string_data
+
+__all__ = [
+    'urlRecast',
+    'htmlRecast',
+    'EscapeSequencesRecast',
+    'MentionsRecast',
+    'ContractionsRecast',
+    'CaseRecast',
+    'EmojiRecast',
+    'HashtagsRecast',
+    'ShortWordsRecast',
+    'StopWordsRecast',
+    'NumbersRecast',
+    'AlphabetRecast',
+    'PunctuationsRecast',
+    'TokenisationRecast',
+    'StemmingRecast',
+    'LemmatizationRecast',
+]
+
+
+# ---------------------------------------------------------------------- #
+# Lazy loading of NLP resources
+# ---------------------------------------------------------------------- #
+def _ensure_nltk(*resources):
+    """Make sure one of the given NLTK resources is available.
+
+    ``resources`` are ``(path, package)`` pairs, e.g.
+    ``('corpora/stopwords', 'stopwords')``. Alternatives are tried in order,
+    so a resource renamed between NLTK versions can be listed twice. Missing
+    data is downloaded on first use (not at import time).
+    """
+    import nltk
+
+    for path, _ in resources:
+        try:
+            nltk.data.find(path)
+            return
+        except (LookupError, OSError):  # NLTK < 3.8 can raise OSError here
+            pass
+
+    for path, package in resources:
+        try:
+            if nltk.download(package, quiet=True):
+                nltk.data.find(path)
+                return
+        except Exception:
+            continue
+
+    packages = ', '.join(repr(package) for _, package in resources)
+    raise LookupError(
+        f'NLTK data {packages} is not installed and could not be downloaded. '
+        f'Install it with: python -m nltk.downloader {resources[0][1]}'
+    )
+
+
+@lru_cache(maxsize=None)
+def _load_spacy(model='en_core_web_sm', disable=()):
+    try:
+        import spacy
+    except ImportError as exc:  # pragma: no cover - spacy is a dependency
+        raise ImportError('spaCy is required for package="spacy": pip install spacy') from exc
+    try:
+        return spacy.load(model, disable=list(disable))
+    except OSError as exc:
+        raise OSError(
+            f'spaCy model {model!r} is not installed. '
+            f'Install it with: python -m spacy download {model}'
+        ) from exc
+
+
+def _squash_spaces(text):
+    return ' '.join(text.split())
+
+
+def _check_package(name, package, supported):
+    if package not in supported:
+        raise ValueError(
+            f'{name}: expected package to be one of {list(supported)}, got {package!r}'
+        )
+
+
+# ---------------------------------------------------------------------- #
+# Recasts
+# ---------------------------------------------------------------------- #
+_URL_IPV4 = r'(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)'
+_URL_IPV6 = (
+    r'(?:(?:[0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|'
+    r'(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|'
+    r'(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|'
+    r'(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6})|'
+    r':(?:(?::[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(?::[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|'
+    r'::(?:ffff(?::0{1,4}){0,1}:){0,1}' + _URL_IPV4 + r'|'
+    r'(?:[0-9a-fA-F]{1,4}:){1,4}:' + _URL_IPV4 + r')'
+)
+# Hosts written with a scheme or "www." may use any letter case ...
+_URL_PREFIXED_HOST = r'(?i:(?:https?://(?:www\.)?|www\.)(?:[\da-z-]+\.)+[a-z]{2,63})'
+# ... bare hosts must be lower case, so "end.Next sentence" is not a URL.
+_URL_BARE_HOST = r'(?:[\da-z-]+\.)+[a-z]{2,6}'
+_URL_IP_HOST = r'(?:(?i:https?://))?(?:' + _URL_IPV4 + r'|' + _URL_IPV6 + r')'
+_URL_PORT = r'(?::[0-9]{1,5})?'
+_URL_PATH = r'(?:/[\w.~%+&=?#-]*)*/?'
+_URL_REGEX = (
+    r'\b((?:' + _URL_PREFIXED_HOST + r'|' + _URL_IP_HOST + r'|' + _URL_BARE_HOST + r')'
+    + _URL_PORT + _URL_PATH + r')\b'
+)
+
 
 class urlRecast(BaseTextRecast):
     """Recast text data by removing or extracting URLs.
@@ -43,10 +142,10 @@ class urlRecast(BaseTextRecast):
 
     Attributes
     ----------
-    get_regex_ : string
+    regex : string
         regex being used by recast
 
-    url_ : list of string(s)
+    urls : list of string(s)
         extracted url(s)
     
 
@@ -89,103 +188,27 @@ class urlRecast(BaseTextRecast):
     >>>
     """
 
-    def __init__(self, process='remove', verbose=0):
+    _name = 'urlRecast'
+    _valid_processes = ('remove', 'extract', 'extract_remove')
+    _extract_attr = 'urls'
+    _compiled = re.compile(_URL_REGEX)
 
+    def __init__(self, process='remove', verbose=0):
         super().__init__(process, verbose)
         self.urls = None
-        self.__regex = r'\b((?:https?://)?(?:(?:www\.)?(?:[\da-z\.-]+)\.(?:[a-z]{2,6})|(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)|(?:(?:[0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6})|:(?:(?::[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(?::[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(?:ffff(?::0{1,4}){0,1}:){0,1}(?:(?:25[0-5]|(?:2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(?:25[0-5]|(?:2[0-4]|1{0,1}[0-9]){0,1}[0-9])|(?:[0-9a-fA-F]{1,4}:){1,4}:(?:(?:25[0-5]|(?:2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(?:25[0-5]|(?:2[0-4]|1{0,1}[0-9]){0,1}[0-9])))(?::[0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])?(?:/[\w\.-]*)*/?)\b'
-        self._name = 'urlRecast'
 
     @property
     def regex(self):
-        return self.__regex
+        return self._compiled.pattern
 
-    
-    def __base_recast(self, text):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string (process='remove')
-            Processed text
-        url : list of strings (process='extract')
-            Extracted URL
-        ntext, url : string, list of strings (process='extract_remove')
-            Processed text, Extracted URL
-        """
-
+    def _recast_text(self, text):
+        if self._process == 'extract':
+            return self._compiled.findall(text)
+        urls = self._compiled.findall(text)
+        text = _squash_spaces(self._compiled.sub(' ', text))
         if self._process == 'remove':
-            text = re.sub(r'\.{3}', '', text)
-            text = re.sub(self.__regex, '', text)
             return text
-
-        elif self._process == 'extract':
-            text = re.sub(r'\.{3}', '', text)
-            url = re.findall(self.__regex, text)
-            return url
-
-        elif self._process in ['extract_remove', 'remove_extract']:
-            text = re.sub(r'\.{3}', '', text)
-            url = re.findall(self.__regex, text)
-            text = re.sub(self.__regex, '', text)
-            return text, url
-
-    def recast(self):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string / list of strings (process='remove')
-            Processed text
-        url : list of strings (process='extract')
-            Extracted URLs
-        ntext, url : string / list of strings (process='extract_remove')
-        """
-        super().recast()
-
-        if self._process in ['remove', 'extract', 'extract_remove', 'remove_extract']:
-            data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-            data_tqdm.set_postfix({'urlRecast process': self._process})
-
-        if self._process in ['remove', 'extract']:
-            recast_text = [self.__base_recast(text) for text in data_tqdm]
-            if self._process == 'extract':
-                self.urls = recast_text
-            else:
-                self.data = recast_text
-            return recast_text
-
-        elif self._process in ['extract_remove', 'remove_extract']:
-            recast_text, urls = [], []
-            for text in data_tqdm:
-                text, url = self.__base_recast(text)
-                recast_text.append(text)
-                urls.append(url)
-            self.urls = urls
-            self.data = recast_text
-            return recast_text, urls
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        ntext : string / list of strings (process='remove')
-            Processed text
-        url : string / list of strings (process='extract')
-            Extracted URLs
-        ntext, url : string / list of strings, list of strings (process='extract_remove')
-            Processed text, Extracted URLs
-        """
-        self.setup(text)
-        return self.recast()
-
+        return text, urls
 
 
 class htmlRecast(BaseTextRecast):
@@ -211,56 +234,22 @@ class htmlRecast(BaseTextRecast):
     'Click Here to have a look at the menu in the services tab'
     """
 
+    _name = 'htmlRecast'
+
     def __init__(self, verbose=0):
-
         super().__init__(verbose=verbose)
-        self._name = 'htmlRecast'
-    
-    def __base_recast(self, text):
-        """Perform selected process on the setup text
 
-        Returns
-        -------
-        ntext : string
-            Processed text
-        """
-        soup = BeautifulSoup(unescape(text), 'lxml')
-        text = soup.get_text()
-        return text
+    @property
+    def _label(self):
+        return 'remove'
 
-    def recast(self):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string / list of strings 
-            Processed text
-        """
-        super().recast()
-
-        data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-        data_tqdm.set_postfix({'htmlRecast process': 'remove'})
-        recast_text = [self.__base_recast(text) for text in data_tqdm]
-        self.data = recast_text
-        return recast_text
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        ntext : string / list of strings
-            Processed text
-        """
-        self.setup(text)
-        return self.recast()
-
+    def _recast_text(self, text):
+        with warnings.catch_warnings():
+            # Plain text that looks like a file name or URL makes bs4 warn.
+            warnings.simplefilter('ignore')
+            soup = BeautifulSoup(unescape(text), 'lxml')
+        # separator=' ' keeps "<p>a</p><p>b</p>" from becoming "ab"
+        return _squash_spaces(soup.get_text(separator=' '))
 
 
 class EscapeSequencesRecast(BaseTextRecast):
@@ -273,9 +262,9 @@ class EscapeSequencesRecast(BaseTextRecast):
 
     Examples
     --------
-    >>> from swachhdata.text import EscapeSequenceRecast
+    >>> from swachhdata.text import EscapeSequencesRecast
     >>> text = 'To have a look at the menu\nClick Here'
-    >>> rec = EscapeSequenceRecast()
+    >>> rec = EscapeSequencesRecast()
     >>> rec.setup(text)
     >>> rec.recast()
     'To have a look at the menu Click Here'
@@ -284,57 +273,18 @@ class EscapeSequencesRecast(BaseTextRecast):
     'To have a look at the menu Click Here'
     """
 
+    _name = 'EscapeSequencesRecast'
+    _table = str.maketrans({'\r': ' ', '\n': ' ', '\t': ' ', '\f': ' ', '\v': ' '})
 
     def __init__(self, verbose=0):
-
         super().__init__(verbose=verbose)
-        self._name = 'EscapeSequencesRecast'
-    
-    def __base_recast(self, text):
-        """Perform selected process on the setup text
 
-        Returns
-        -------
-        ntext : string
-            Processed text
-        """
+    @property
+    def _label(self):
+        return 'remove'
 
-        ntext = text.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ').replace('\n', ' ').replace('\f', ' ')
-        return ntext
-
-    def recast(self):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string / list of strings 
-            Processed text
-        """
-        super().recast()
-        
-        data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-        data_tqdm.set_postfix({'EscapeSequencesRecast process': 'remove'})
-        recast_text = [self.__base_recast(text) for text in data_tqdm]
-        self.data = recast_text
-        return recast_text
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        ntext : string / list of strings (process='remove')
-            Processed text
-        """
-        self.setup(text)
-        return self.recast()
-
+    def _recast_text(self, text):
+        return text.translate(self._table)
 
 
 class MentionsRecast(BaseTextRecast):
@@ -356,19 +306,19 @@ class MentionsRecast(BaseTextRecast):
 
     Attributes
     ----------
-    get_regex_ : string
+    regex : string
         regex being used by recast
 
-    mention_ : list of string(s)
+    mentions : list of string(s)
         extracted mention(s)
     
 
     Examples
     --------
     >>> # process='remove'
-    >>> from swachhdata.text import MentionRecast
+    >>> from swachhdata.text import MentionsRecast
     >>> text = 'If you like the service we offer, post a review on google and tag us @jondoe'
-    >>> rec = MentionRecast(process='remove')
+    >>> rec = MentionsRecast(process='remove')
     >>> rec.setup(text)
     >>> rec.recast()
     'If you like the service we offer, post a review on google and tag us'
@@ -377,9 +327,9 @@ class MentionsRecast(BaseTextRecast):
     'If you like the service we offer, post a review on google and tag us'
     >>> 
     >>> # process='extract'
-    >>> from swachhdata.text import MentionRecast
+    >>> from swachhdata.text import MentionsRecast
     >>> text = 'If you like the service we offer, post a review on google and tag us @jondoe'
-    >>> rec = MentionRecast(process='extract')
+    >>> rec = MentionsRecast(process='extract')
     >>> rec.setup(text)
     >>> rec.recast()
     ['@jondoe']
@@ -388,9 +338,9 @@ class MentionsRecast(BaseTextRecast):
     ['@jondoe']
     >>> 
     >>> # process='extract_remove'
-    >>> from swachhdata.text import MentionRecast
+    >>> from swachhdata.text import MentionsRecast
     >>> text = 'If you like the service we offer, post a review on google and tag us @jondoe'
-    >>> rec = MentionRecast(process='extract_remove')
+    >>> rec = MentionsRecast(process='extract_remove')
     >>> rec.setup(text)
     >>> rec.recast()
     'If you like the service we offer, post a review on google and tag us'
@@ -401,97 +351,29 @@ class MentionsRecast(BaseTextRecast):
     ['@jondoe']
     """
 
-    def __init__(self, process='remove', verbose=0):
+    _name = 'MentionsRecast'
+    _valid_processes = ('remove', 'extract', 'extract_remove')
+    _extract_attr = 'mentions'
+    # Not preceded by a word character (so e-mail addresses are left alone),
+    # and not ending in '.', ':' or '-' (so "@jondoe." gives "@jondoe").
+    _compiled = re.compile(r'(?<![\w@])(@\w(?:[\w.:-]*\w)?)')
 
+    def __init__(self, process='remove', verbose=0):
         super().__init__(process, verbose)
-        self.__regex = '([@][A-Za-z0-9._:-]+)'
-        self._name = 'MentionsRecast'
+        self.mentions = None
 
     @property
     def regex(self):
-        return self.__regex
-    
-    def __base_recast(self, text):
-        """Perform selected process on the setup text
+        return self._compiled.pattern
 
-        Returns
-        -------
-        text : string (process='remove')
-            Processed text
-        mention : list of strings (process='extract')
-            Extracted Mention(s)
-        text, mention : string, list of strings (process='extract_remove')
-            Processed text, Extracted Mention(s)
-        """
+    def _recast_text(self, text):
+        if self._process == 'extract':
+            return self._compiled.findall(text)
+        mentions = self._compiled.findall(text)
+        text = _squash_spaces(self._compiled.sub(' ', text))
         if self._process == 'remove':
-            return ' '.join(re.sub(self.__regex, ' ', text).split())
-
-        elif self._process == 'extract':
-            mention = re.findall(self.__regex, text)
-            return mention
-
-        elif self._process in ['extract_remove', 'remove_extract']:
-            mention = re.findall(self.__regex, text)
-            text = ' '.join(re.sub(self.__regex, ' ', text).split())
-            return text, mention
-
-    def recast(self):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        text : string / list of strings (process='remove')
-            Processed text
-        mention : list of strings (process='extract')
-            Extracted Mention(s)
-        text, mention : string / list of strings (process='extract_remove')
-            Processed text, Extracted Mention(s)
-        """
-        super().recast()
-
-        if self._process in ['remove', 'extract', 'extract_remove', 'remove_extract']:
-            data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-            data_tqdm.set_postfix({'MentionRecast process': self._process})
-
-        if self._process in ['remove', 'extract']:
-            recast_text = [self.__base_recast(text) for text in data_tqdm]
-            if self._process == 'extract':
-                self.mentions = recast_text
-            else:
-                self.data = recast_text
-            return recast_text
-
-        elif self._process in ['extract_remove', 'remove_extract']:
-            recast_text, mentions = [], []
-            for text in data_tqdm:
-                text, mention = self.__base_recast(text)
-                recast_text.append(text)
-                mentions.append(mention)
-            self.mentions = mentions
-            self.data = recast_text
-            return recast_text, mentions
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        text : string / list of strings (process='remove')
-            Processed text
-        mentions : string / list of strings (process='extract')
-            Extracted Mention(s)
-        text, mentions : string / list of strings, list of strings (process='extract_remove')
-            Processed text, Extracted Mention(s)
-        """
-        self.setup(text)
-        return self.recast()
-
+            return text
+        return text, mentions
 
 
 class ContractionsRecast(BaseTextRecast):
@@ -515,55 +397,18 @@ class ContractionsRecast(BaseTextRecast):
     >>> rec.setup_recast(text)
     'They are going to wildlife sanctuary, I guess Jon is going to be there too.'
     """
+
+    _name = 'ContractionsRecast'
+
     def __init__(self, verbose=0):
-
         super().__init__(verbose=verbose)
-        self._name = 'ContractionsRecast'
-    
-    def __base_recast(self, text):
-        """Perform selected process on the setup text
 
-        Returns
-        -------
-        text : string
-            Processed text
-        """
-        text = contractions.fix(text)
-        return text
+    @property
+    def _label(self):
+        return 'expand'
 
-    def recast(self):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string / list of strings 
-            Processed text
-        """
-        super().recast()
-
-        data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-        data_tqdm.set_postfix({'ContractionsRecast process': 'remove'})
-        recast_text = [self.__base_recast(text) for text in data_tqdm]
-        self.data = recast_text
-        return recast_text
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        ntext : string / list of strings (process='remove')
-            Processed text
-        """
-        self.setup(text)
-        return self.recast()
-
+    def _recast_text(self, text):
+        return contractions.fix(text)
 
 
 class CaseRecast(BaseTextRecast):
@@ -616,79 +461,34 @@ class CaseRecast(BaseTextRecast):
     'You Can Have A Look At Our Catalogue In The Services Tab'
     """
 
+    _name = 'CaseRecast'
+    _valid_processes = ('lower', 'upper', 'fupper')
+    _process_aliases = {'title': 'fupper', 'proper': 'fupper'}
+
     def __init__(self, process='lower', verbose=0):
-
         super().__init__(process, verbose)
-        self._name = 'CaseRecast'
 
-    def __base_recast(self, text):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        text : string (process='remove')
-            Processed text
-        rec : list of strings (process='extract')
-            Extracted rec
-        text, rec : string, list of strings (process='extract_remove')
-            Processed text, Extracted rec
-        """
+    def _recast_text(self, text):
         if self._process == 'lower':
             return text.lower()
-
-        elif self._process == 'upper':
+        if self._process == 'upper':
             return text.upper()
-    
-        elif self._process in ['fupper', 'title', 'proper']:
-            return text.title()
-
-    def recast(self):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string / list of strings
-            Processed text
-        """
-        super().recast()
-
-        data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-        data_tqdm.set_postfix({'CaseRecast process': self._process})
-        recast_text = [self.__base_recast(text) for text in data_tqdm]
-        self.data = recast_text
-        return recast_text
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        ntext : string / list of strings
-            Processed text
-        """
-        self.setup(text)
-        return self.recast()
-
+        return text.title()
 
 
 class EmojiRecast(BaseTextRecast):
-    """Recast text data by removing, replaing or extracting Emoji(s).
+    """Recast text data by removing, replacing or extracting Emoji(s).
     
     Parameters
     ----------
     process: string ('remove', 'replace', 'extract', 'extract_remove', 'extract_replace'), default='remove'
-    space_out = bool (True, False), default=False
+    space_out: bool, default=False
+        put spaces around emoji before processing (useful with process="replace")
     verbose: int (0, 1, -1), default=0
 
     Attributes
     ----------
-    emoji : list of emoji(s)
+    emojis : list of emoji(s)
         extracted emoji(s)
 
     Examples
@@ -751,124 +551,34 @@ class EmojiRecast(BaseTextRecast):
     ['😊']
     """
 
-    def __init__(self, process='remove', space_out=False, verbose=0):
+    _name = 'EmojiRecast'
+    _valid_processes = ('remove', 'replace', 'extract', 'extract_remove', 'extract_replace')
+    _extract_attr = 'emojis'
 
+    def __init__(self, process='remove', space_out=False, verbose=0):
         super().__init__(process, verbose)
         self._space_out = space_out
         self.emojis = None
-        self._emoji_list = list(EMOJI_DATA.keys())
-        self._name = 'EmojiRecast'
 
-    def __base_recast(self, text):
-        """Perform selected process on the setup text
+    def _recast_text(self, text):
+        # emoji.emoji_list understands multi-codepoint emoji such as
+        # skin tones, flags and ZWJ sequences (👍🏽, 🇮🇳, 👨‍👩‍👧).
+        found = [item['emoji'] for item in emoji.emoji_list(text)]
+        if self._process == 'extract':
+            return found
 
-        Parameters
-        ----------
-        text : string / pandas.core.series.Series
+        if self._space_out and found:
+            text = emoji.replace_emoji(text, replace=lambda chars, data: f' {chars} ')
+            text = _squash_spaces(text)
 
-        Returns
-        -------
-        ntext : string (process='remove' / process='replace')
-            Processed text
-        emoji : list of strings (process='extract')
-            Extracted Emojis
-        ntext, emoji : string, list of strings (process='extract_remove' / process='extract_replace')
-            Processed text, Extracted Emojis
-        """
-        if self._space_out:
-            spaced = ''
-            for char in text:
-                if char in self._emoji_list:
-                    spaced += ' '
-                spaced += char
-            text = spaced
-            text = re.sub(' +', ' ', text)
-        
-        if self._process == 'remove':
-            allchars = [str for str in text]
-            emoji_list = [c for c in allchars if c in self._emoji_list]
-            text = ' '.join([str for str in text.split() if not any(j in str for j in emoji_list)])
-            return text
-
-        elif self._process == 'replace':
+        if self._process in ('remove', 'extract_remove'):
+            text = _squash_spaces(emoji.replace_emoji(text, replace=' '))
+        else:
             text = emoji.demojize(text, delimiters=('', ''))
-            return text
 
-        elif self._process == 'extract':
-            allchars = [str for str in text]
-            emoji_list = [c for c in allchars if c in self._emoji_list]
-            return emoji_list
-        
-        elif self._process in ['extract_remove', 'remove_extract']:
-            allchars = [str for str in text]
-            emoji_list = [c for c in allchars if c in self._emoji_list]
-            text = ' '.join([str for str in text.split() if not any(j in str for j in emoji_list)])
-            return text, emoji_list
-        
-        elif self._process in ['extract_replace', 'replace_extract']:
-            allchars = [str for str in text]
-            emoji_list = [c for c in allchars if c in self._emoji_list]
-            text = emoji.demojize(text, delimiters=('', ''))
-            return text, emoji_list
-
-    def recast(self):
-        """
-        Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string / list of strings (process='remove' / process='replace')
-            Processed text
-        emoji : string / list of strings (process='extract')
-            Extracted Emojis
-        ntext, emoji : string / list of strings, list of strings (process='extract_remove' / process='extract_replace')
-            Processed text, Extracted Emojis
-        """
-        super().recast()
-
-        if self._process in ['remove', 'extract', 'replace', 'extract_remove', 'remove_extract', 'extract_replace', 'replace_extract']:
-            data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-            data_tqdm.set_postfix({'EmojiRecast process': self._process})
-
-        if self._process in ['remove', 'extract', 'replace']:
-            recast_text = [self.__base_recast(text) for text in data_tqdm]
-            if self._process == 'extract':
-                self.emojis = recast_text
-            else:
-                self.data = recast_text
-            return recast_text
-
-        elif self._process in ['extract_remove', 'remove_extract', 'extract_replace', 'replace_extract']:
-            recast_text, emojis = [], []
-            for text in data_tqdm:
-                text, emoji = self.__base_recast(text)
-                recast_text.append(text)
-                emojis.append(emoji)
-            self.emojis = emojis
-            self.data = recast_text
-            return recast_text, emojis
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        ntext : string / list of strings (process='remove' / process='replace')
-            Processed text
-        emoji : string / list of strings (process='extract')
-            Extracted Emojis
-        ntext, emoji : string / list of strings, list of strings (process='extract_remove' / process='extract_replace')
-            Processed text, Extracted Emojis
-        """
-        self.setup(text)
-        return self.recast()
-
+        if self._process.startswith('extract_'):
+            return text, found
+        return text
 
 
 class HashtagsRecast(BaseTextRecast):
@@ -887,7 +597,7 @@ class HashtagsRecast(BaseTextRecast):
 
     Attributes
     ----------
-    get_regex_ : string
+    regex : string
         regex being used by recast
 
     hashtags : list of string(s)
@@ -896,9 +606,9 @@ class HashtagsRecast(BaseTextRecast):
     Examples
     --------
     >>> # process='remove'
-    >>> from swachhdata.text import HashtagRecast
+    >>> from swachhdata.text import HashtagsRecast
     >>> text = 'Post a photo with tag #samplephoto to win prizes'
-    >>> rec = HashtagRecast(process='remove')
+    >>> rec = HashtagsRecast(process='remove')
     >>> rec.setup(text)
     >>> rec.recast()
     'Post a photo with tag to win prizes'
@@ -907,9 +617,9 @@ class HashtagsRecast(BaseTextRecast):
     'Post a photo with tag to win prizes'
     >>> 
     >>> # process='extract'
-    >>> from swachhdata.text import HashtagRecast
+    >>> from swachhdata.text import HashtagsRecast
     >>> text = 'Post a photo with tag #samplephoto to win prizes'
-    >>> rec = HashtagRecast(process='extract')
+    >>> rec = HashtagsRecast(process='extract')
     >>> rec.setup(text)
     >>> rec.recast()
     ['#samplephoto']
@@ -918,9 +628,9 @@ class HashtagsRecast(BaseTextRecast):
     ['#samplephoto']
     >>> 
     >>> # process='extract_remove'
-    >>> from swachhdata.text import HashtagRecast
+    >>> from swachhdata.text import HashtagsRecast
     >>> text = 'Post a photo with tag #samplephoto to win prizes'
-    >>> rec = HashtagRecast(process='extract_remove')
+    >>> rec = HashtagsRecast(process='extract_remove')
     >>> rec.setup(text)
     >>> rec.recast()
     'Post a photo with tag to win prizes'
@@ -931,101 +641,27 @@ class HashtagsRecast(BaseTextRecast):
     ['#samplephoto']
     """
 
-    def __init__(self, process='remove', verbose=0):
+    _name = 'HashtagsRecast'
+    _valid_processes = ('remove', 'extract', 'extract_remove')
+    _extract_attr = 'hashtags'
+    _compiled = re.compile(r'(?<![\w#&])(#\w+)')
 
+    def __init__(self, process='remove', verbose=0):
         super().__init__(process, verbose)
         self.hashtags = None
-        self.__regex = '([#][A-Za-z0-9_]+)'
-        self._name = 'HashtagsRecast'
-    
+
     @property
     def regex(self):
-        return self.__regex
-    
-    def __base_recast(self, text):
-        """Perform selected process on the setup text
+        return self._compiled.pattern
 
-        Returns
-        -------
-        ntext : string (process='remove')
-            Processed text
-        hashtag : list of strings (process='extract')
-            Extracted Hashtag(s)
-        ntext, hashtag : string, list of strings (process='extract_remove')
-            Processed text, Extracted Hashtag(s)
-        """
-
+    def _recast_text(self, text):
+        if self._process == 'extract':
+            return self._compiled.findall(text)
+        hashtags = self._compiled.findall(text)
+        text = _squash_spaces(self._compiled.sub(' ', text))
         if self._process == 'remove':
-            text = ' '.join(re.sub('([#][A-Za-z0-9_]+)', ' ', text).split())
             return text
-
-        elif self._process == 'extract':
-            hashtag = re.findall('([#][A-Za-z0-9_]+)', text)
-            return hashtag
-
-        elif self._process in ['extract_remove', 'remove_extract']:
-            hashtag = re.findall('([#][A-Za-z0-9_]+)', text)
-            text = ' '.join(re.sub('([#][A-Za-z0-9_]+)', ' ', text).split())
-            return text, hashtag
-
-
-    def recast(self):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string / list of strings (process='remove')
-            Processed text
-        hashtag : list of strings (process='extract')
-            Extracted Hashtag(s)
-        ntext, hashtag : string / list of strings (process='extract_remove')
-            Processed text, Extracted Hashtag(s)
-        """
-        super().recast()
-
-        if self._process in ['remove', 'extract', 'extract_remove', 'remove_extract']:
-            data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-            data_tqdm.set_postfix({'HashtagsRecast process': self._process})
-
-        if self._process in ['remove', 'extract']:
-            recast_text = [self.__base_recast(text) for text in data_tqdm]
-            if self._process == 'extract':
-                self.hashtags = recast_text
-            else:
-                self.data = recast_text
-            return recast_text
-
-        elif self._process in ['extract_remove', 'remove_extract']:
-            recast_text, hashtags = [], []
-            for text in data_tqdm:
-                text, hashtag = self.__base_recast(text)
-                recast_text.append(text)
-                hashtags.append(hashtag)
-            self.hashtags = hashtags
-            self.data = recast_text
-            return recast_text, hashtags
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        ntext : string / list of strings (process='remove')
-            Processed text
-        hashtag : string / list of strings (process='extract')
-            Extracted Hashtag(s)
-        ntext, hashtag : string / list of strings, list of strings (process='extract_remove')
-            Processed text, Extracted Hashtag(s)
-        """
-        self.setup(text)
-        return self.recast()
-
+        return text, hashtags
 
 
 class ShortWordsRecast(BaseTextRecast):
@@ -1051,58 +687,20 @@ class ShortWordsRecast(BaseTextRecast):
     'have look catalogue services'
     """
 
-    def __init__(self, min_length=3, verbose=0):
+    _name = 'ShortWordsRecast'
 
+    def __init__(self, min_length=3, verbose=0):
+        if isinstance(min_length, bool) or not isinstance(min_length, int) or min_length < 0:
+            raise ValueError(f'min_length must be a non-negative int, got {min_length!r}')
         super().__init__(verbose=verbose)
         self._min_length = min_length
-        self._name = 'ShortWordsRecast'
 
-    
-    def __base_recast(self, text):
-        """Perform selected process on the setup text
+    @property
+    def _label(self):
+        return f'remove [min_length={self._min_length}]'
 
-        Returns
-        -------
-        ntext : string
-            Processed text
-        """
-        ntext = [word for word in text.split() if len(word) > self._min_length]
-        text = ' '.join(ntext)
-        return text
-
-    def recast(self):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string / list of strings 
-            Processed text
-        """
-        super().recast()
-        data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-        data_tqdm.set_postfix({f'ShortWordsRecast [min_length = {self._min_length}] process': 'remove'})
-        recast_text = [self.__base_recast(text) for text in data_tqdm]
-        self.data = recast_text
-        return recast_text
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        ntext : string / list of strings
-            Processed text
-        """
-
-        self.setup(text)
-        return self.recast()
-
+    def _recast_text(self, text):
+        return ' '.join(word for word in text.split() if len(word) > self._min_length)
 
 
 class StopWordsRecast(BaseTextRecast):
@@ -1110,9 +708,11 @@ class StopWordsRecast(BaseTextRecast):
     
     Parameters
     ----------
-    package: str ('nltk', 'spacy', 'gensim', 'custom'), default='nltk'
-    stopwords: list (package='custom'), list of stopwords 
+    package: str ('nltk', 'spacy', 'custom'), default='nltk'
+    stopwords: list (package='custom'), list of stopwords
     verbose: int (0, 1, -1), default=0
+    ignore_case: bool, default=False
+        also remove stop words written with capitals (e.g. 'You', 'The')
 
 
     Examples
@@ -1128,72 +728,45 @@ class StopWordsRecast(BaseTextRecast):
     'You look catalogue services tab'
     """
 
-    def __init__(self, package='nltk', stopwords=None, verbose=0):
+    _name = 'StopWordsRecast'
 
+    def __init__(self, package='nltk', stopwords=None, verbose=0, ignore_case=False):
+        _check_package(self._name, package, ('nltk', 'spacy', 'custom'))
         if package == 'custom':
-            probe_string_data(stopwords)
-        
+            if stopwords is None:
+                raise ValueError('StopWordsRecast: package="custom" needs a stopwords list')
+            stopwords = probe_string_data(stopwords)
         super().__init__(verbose=verbose)
         self._package = package
-        self._stopWords = stopwords
-        self._name = 'StopWordsRecast'
-    
-    def __setup_package(self):
+        self._ignore_case = ignore_case
+        self._custom = stopwords
+        self._stopWords = None
 
+    @property
+    def _label(self):
+        return f'remove [package={self._package}]'
+
+    def _prepare(self):
+        if self._stopWords is not None:
+            return
         if self._package == 'nltk':
+            _ensure_nltk(('corpora/stopwords', 'stopwords'))
             from nltk.corpus import stopwords
-            self._stopWords = set(stopwords.words('english'))
-
+            words = stopwords.words('english')
         elif self._package == 'spacy':
-            sp = spacy.load('en_core_web_sm')
-            self._stopWords = sp.Defaults.stop_words
+            # The stop word list ships with spaCy itself; no model is needed.
+            from spacy.lang.en.stop_words import STOP_WORDS
+            words = STOP_WORDS
+        else:
+            words = self._custom
+        if self._ignore_case:
+            words = [word.lower() for word in words]
+        self._stopWords = frozenset(words)
 
-    def __base_recast(self, text):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string
-            Processed text
-        """
-        ntext = [word for word in text.split() if word not in self._stopWords]
-        text = ' '.join(ntext)
-        return text
-
-    def recast(self):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string / list of strings
-            Processed text
-        """
-        super().recast()
-        self.__setup_package()
-
-        data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-        data_tqdm.set_postfix({f'StopWordsRecast [package={self._package}] process': 'remove'})
-        recast_text = [self.__base_recast(text) for text in data_tqdm]
-        self.data = recast_text
-        return recast_text
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        ntext : string / list of strings
-            Processed text
-        """
-        self.setup(text)
-        return self.recast()
-
+    def _recast_text(self, text):
+        if self._ignore_case:
+            return ' '.join(word for word in text.split() if word.lower() not in self._stopWords)
+        return ' '.join(word for word in text.split() if word not in self._stopWords)
 
 
 class NumbersRecast(BaseTextRecast):
@@ -1201,14 +774,15 @@ class NumbersRecast(BaseTextRecast):
 
     Number formats supported:
     * 1234567
-    * 1,234,567 (use seperator=',')
-    * 12,34,567 (use seperator=',')
-    * 123.4567 (if not decimal, use seperator='.')
+    * 1,234,567 (use separator=',')
+    * 12,34,567 (use separator=',')
+    * 123.4567 (if not decimal, use separator='.')
     
     Parameters
     ----------
     process: string ('remove', 'replace', 'extract', 'extract_remove', 'extract_replace'), default='remove'
-    seperator = str (',', '.'), default=None
+    separator: str (',', '.'), default=None
+        thousands separator removed between digits (``seperator`` is still accepted)
     verbose: int (0, 1, -1), default=0
 
     Attributes
@@ -1220,9 +794,9 @@ class NumbersRecast(BaseTextRecast):
     Examples
     --------
     >>> # process='remove'
-    >>> from swachhdata.text import NumberRecast
+    >>> from swachhdata.text import NumbersRecast
     >>> text = 'The sales turnover of quarter 1 this year was $ 123456'
-    >>> rec = NumberRecast(process='remove')
+    >>> rec = NumbersRecast(process='remove')
     >>> rec.setup(text)
     >>> rec.recast()
     'The sales turnover of quarter  this year was $ '
@@ -1231,9 +805,9 @@ class NumbersRecast(BaseTextRecast):
     'The sales turnover of quarter  this year was $ '
     >>> 
     >>> # process='replace'
-    >>> from swachhdata.text import NumberRecast
+    >>> from swachhdata.text import NumbersRecast
     >>> text = 'The sales turnover of quarter 1 this year was $ 123456'
-    >>> rec = NumberRecast(process='replace')
+    >>> rec = NumbersRecast(process='replace')
     >>> rec.setup(text)
     >>> rec.recast()
     'The sales turnover of quarter one this year was $ one hundred and twenty-three thousand, four hundred and fifty-six'
@@ -1242,9 +816,9 @@ class NumbersRecast(BaseTextRecast):
     'The sales turnover of quarter one this year was $ one hundred and twenty-three thousand, four hundred and fifty-six'
     >>> 
     >>> # process='extract'
-    >>> from swachhdata.text import NumberRecast
+    >>> from swachhdata.text import NumbersRecast
     >>> text = 'The sales turnover of quarter 1 this year was $ 123456'
-    >>> rec = NumberRecast(process='extract')
+    >>> rec = NumbersRecast(process='extract')
     >>> rec.setup(text)
     >>> rec.recast()
     ['1', '123456']
@@ -1252,9 +826,9 @@ class NumbersRecast(BaseTextRecast):
     >>> rec.setup_recast(text)
     ['1', '123456']
     >>> # process='extract_remove'
-    >>> from swachhdata.text import NumberRecast
+    >>> from swachhdata.text import NumbersRecast
     >>> text = 'The sales turnover of quarter 1 this year was $ 123456'
-    >>> rec = NumberRecast(process='extract_remove')
+    >>> rec = NumbersRecast(process='extract_remove')
     >>> rec.setup(text)
     >>> rec.recast()
     'The sales turnover of quarter  this year was $ '
@@ -1264,9 +838,9 @@ class NumbersRecast(BaseTextRecast):
     'The sales turnover of quarter  this year was $ '
     ['1', '123456']
     >>> # process='extract_replace'
-    >>> from swachhdata.text import NumberRecast
+    >>> from swachhdata.text import NumbersRecast
     >>> text = 'The sales turnover of quarter 1 this year was $ 123456'
-    >>> rec = NumberRecast(process='extract_replace')
+    >>> rec = NumbersRecast(process='extract_replace')
     >>> rec.setup(text)
     >>> rec.recast()
     'The sales turnover of quarter one this year was $ one hundred and twenty-three thousand, four hundred and fifty-six'
@@ -1277,107 +851,49 @@ class NumbersRecast(BaseTextRecast):
     ['1', '123456']
     """
 
-    def __init__(self, process='remove', seperator=None, verbose=0):
+    _name = 'NumbersRecast'
+    _valid_processes = ('remove', 'replace', 'extract', 'extract_remove', 'extract_replace')
+    _extract_attr = 'numbers'
+    _number = re.compile(r'[0-9]+')
+    _separators = {
+        ',': re.compile(r'(?<=\d),(?=\d)'),
+        '.': re.compile(r'(?<=\d)\.(?=\d)'),
+    }
 
+    def __init__(self, process='remove', separator=None, verbose=0, seperator=None):
+        if separator is None:
+            # "seperator" is the original (misspelt) name, kept for compatibility.
+            separator = seperator
+        if separator not in (None, ',', '.'):
+            raise ValueError(f"separator must be None, ',' or '.', got {separator!r}")
         super().__init__(process, verbose)
-        self._seperator = seperator
+        self._separator = separator
         self.numbers = None
-        self._name = 'NumbersRecast'
-    
-    def __base_recast(self, text):
-        """Perform selected process on the setup text
 
-        Returns
-        -------
-        ntext : string (process='remove' / process='replace')
-            Processed text
-        number : list of strings (process='extract')
-            Extracted Number(s)
-        ntext, number : string, list of strings (process='extract_remove' / process='extract_replace')
-            Processed text, Extracted Number(s)
-        """
-        if self._seperator == ',':
-            text = re.sub(r'(?<!\B)[,](?!\B)', '', text)
-        
-        elif self._seperator == '.':
-            text = re.sub(r'(?<!\B)[.](?!\B)', '', text)
-        
-        if self._process == 'remove':
-            return re.sub(r'[0-9]+', '', text, 0)
+    @staticmethod
+    def _to_words(match):
+        try:
+            return num2words.num2words(int(match.group(0)))
+        except (OverflowError, ValueError, NotImplementedError):
+            return match.group(0)
 
-        elif self._process == 'replace':
-            return re.sub(r'(\d+)', lambda x: num2words.num2words(int(x.group(0))), text, 0)
+    def _recast_text(self, text):
+        if self._separator is not None:
+            # Only drop the separator between two digits, never between words.
+            text = self._separators[self._separator].sub('', text)
 
-        elif self._process == 'extract':
-            return re.findall(r'[0-9]+', text, 0)
-        
-        elif self._process in ['extract_remove', 'remove_extract']:
-            numbers = re.findall(r'[0-9]+', text, 0)
-            text = re.sub(r'[0-9]+', '', text, 0)
+        if self._process == 'extract':
+            return self._number.findall(text)
+
+        numbers = self._number.findall(text)
+        if self._process in ('remove', 'extract_remove'):
+            text = self._number.sub('', text)
+        else:
+            text = self._number.sub(self._to_words, text)
+
+        if self._process.startswith('extract_'):
             return text, numbers
-        
-        elif self._process in ['extract_replace', 'replace_extract']:
-            numbers = re.findall(r'[0-9]+', text, 0)
-            text = re.sub(r'(\d+)', lambda x: num2words.num2words(int(x.group(0))), text, 0)
-            return text, numbers
-
-
-    def recast(self):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string (process='remove' / process='replace')
-            Processed text
-        number : list of strings (process='extract')
-            Extracted Number(s)
-        ntext, number : string, list of strings (process='extract_remove' / process='extract_replace')
-            Processed text, Extracted Number(s)
-        """
-        super().recast()
-
-        if self._process in ['remove', 'extract', 'replace', 'extract_remove', 'remove_extract', 'extract_replace', 'replace_extract']:
-            data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-            data_tqdm.set_postfix({'NumberRecast process': self._process})
-
-        if self._process in ['remove', 'extract', 'replace']:
-            recast_text = [self.__base_recast(text) for text in data_tqdm]
-            if self._process == 'extract':
-                self.numbers = recast_text
-            else:
-                self.data = recast_text
-            return recast_text
-
-        elif self._process in ['extract_remove', 'remove_extract', 'extract_replace', 'replace_extract']:
-            recast_text, numbers = [], []
-            for text in data_tqdm:
-                text, number = self.__base_recast(text)
-                recast_text.append(text)
-                numbers.append(number)
-            self.numbers = numbers
-            return recast_text, numbers
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        ntext : string (process='remove' / process='replace')
-            Processed text
-        number : list of strings (process='extract')
-            Extracted Number(s)
-        ntext, number : string, list of strings (process='extract_remove' / process='extract_replace')
-            Processed text, Extracted Number(s)
-        """
-        self.setup(text)
-        return self.recast()
-
+        return text
 
 
 class AlphabetRecast(BaseTextRecast):
@@ -1403,83 +919,40 @@ class AlphabetRecast(BaseTextRecast):
     'It was past lunch time so the   of us dropped by The Main Street Cafe  for a late lunch '
     """
 
+    _name = 'AlphabetRecast'
+    _steps = ('all', 'keep_alpha', 'rem_non_ascii', 'rem_acc_char')
+
     def __init__(self, process='all', verbose=0):
+        steps = process if isinstance(process, list) else [process]
+        if not steps:
+            raise ValueError('AlphabetRecast: process list is empty')
+        for step in steps:
+            if step not in self._steps:
+                raise ValueError(
+                    f'AlphabetRecast: unsupported process {step!r}, expected one of {list(self._steps)}'
+                )
+        super().__init__(process, verbose)
+        self._steps_to_run = steps
 
-        super().__init__(verbose=verbose)
-        self._process = process
-        self._name = 'AlphabetRecast'
-    
-    def __base_recast(self, text, process):
-        """Perform selected process on the setup text
+    @property
+    def _label(self):
+        return ', '.join(self._steps_to_run)
 
-        Returns
-        -------
-        ntext : string
-            Processed text
-        """
-
-        if process == 'all':
+    @staticmethod
+    def _apply(text, step):
+        if step == 'all':
             text = unicodedata.normalize('NFKD', text).encode('ascii', 'ignore').decode('utf-8', 'ignore')
-            text = re.sub(r'[^\x00-\x7F]+', ' ', text)
-            text = re.sub(r'[^a-zA-Z]', ' ', text, 0)
-            return text
-
-        elif process == 'keep_alpha':
-            return re.sub(r'[^a-zA-Z]', ' ', text, 0)
-
-        elif process == 'rem_non_ascii':
+            return re.sub(r'[^a-zA-Z]', ' ', text)
+        if step == 'keep_alpha':
+            return re.sub(r'[^a-zA-Z]', ' ', text)
+        if step == 'rem_non_ascii':
             return re.sub(r'[^\x00-\x7F]+', ' ', text)
+        return unicodedata.normalize('NFKD', text).encode('ascii', 'ignore').decode('utf-8', 'ignore')
 
-        elif process == 'rem_acc_char':
-            return unicodedata.normalize('NFKD', text).encode('ascii', 'ignore').decode('utf-8', 'ignore')
-
-
-    def recast(self):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string / list of strings
-            Processed text
-        """
-        super().recast()
-        
-        text = self.data
-        if isinstance(self._process, list):
-
-            for process in self._process:
-                data_tqdm = tqdm(text, leave=self._verbose_status, disable=self._verbose)
-                data_tqdm.set_postfix({'AlphabetRecast process': f'{process}'})
-                text = [self.__base_recast(text, process) for text in data_tqdm]
-            
-            self.data = text
-            return text
-        
-        elif isinstance(self._process, str):
-
-            data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-            data_tqdm.set_postfix({'AlphabetRecast process': f'{self._process}'})
-            recast_text = [self.__base_recast(text, self._process) for text in data_tqdm]
-            self.data = recast_text
-            return recast_text
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        ntext : string / list of strings
-            Processed text
-        """
-        self.setup(text)
-        return self.recast()
-
+    def _recast_text(self, text):
+        for step in self._steps_to_run:
+            text = self._apply(text, step)
+        return text
 
 
 class PunctuationsRecast(BaseTextRecast):
@@ -1492,9 +965,9 @@ class PunctuationsRecast(BaseTextRecast):
 
     Examples
     --------
-    >>> from swachhdata.text import PunctuationRecast
+    >>> from swachhdata.text import PunctuationsRecast
     >>> text = 'Have you fed that dog? I told you, "Don't feed that dog!"'
-    >>> rec = PunctuationRecast()
+    >>> rec = PunctuationsRecast()
     >>> rec.setup(text)
     >>> rec.recast()
     'Have you fed that dog I told you Don t feed that dog'
@@ -1503,54 +976,18 @@ class PunctuationsRecast(BaseTextRecast):
     'Have you fed that dog I told you Don t feed that dog'
     """
 
+    _name = 'PunctuationsRecast'
+    _table = str.maketrans(string.punctuation, ' ' * len(string.punctuation))
+
     def __init__(self, verbose=0):
-
         super().__init__(verbose=verbose)
-        self._name = 'PunctuationsRecast'
-    
-    def __base_recast(self, text):
-        """Perform selected process on the setup text
 
-        Returns
-        -------
-        ntext : string
-            Processed text
-        """
-        return text.translate(str.maketrans(string.punctuation, ' ' * len(string.punctuation))).replace(' '*4, ' ').replace(' '*3, ' ').replace(' '*2, ' ').strip()
+    @property
+    def _label(self):
+        return 'remove'
 
-    def recast(self):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string / list of strings
-            Processed text
-        """
-        super().recast()
-
-        data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-        data_tqdm.set_postfix({'PunctuationRecast process': 'remove'})
-        recast_text = [self.__base_recast(text) for text in data_tqdm]
-        self.data = recast_text
-        return recast_text
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        ntext : string / list of strings
-            Processed text
-        """
-        self.setup(text)
-        return self.recast()
-
+    def _recast_text(self, text):
+        return _squash_spaces(text.translate(self._table))
 
 
 class TokenisationRecast(BaseTextRecast):
@@ -1563,7 +1000,16 @@ class TokenisationRecast(BaseTextRecast):
     Parameters
     ----------
     package: string ('nltk', 'spacy'), default='nltk'
-    method: string ('word', 'sentence'), default=None
+    method: string ('word', 'sentence'), default='word'
+
+    Attributes
+    ----------
+    tokens : list of list(s) of token(s)
+
+    Notes
+    -----
+    The output is lists of tokens rather than text, so in a Pipeline
+    TokenisationRecast can only be the last step.
     verbose: int (0, 1, -1), default=0
     
 
@@ -1582,7 +1028,7 @@ class TokenisationRecast(BaseTextRecast):
     >>> 
     >>> # method='sentence'
     >>> from swachhdata.text import TokenisationRecast
-    >>> text = 'You can have a look at our catalogue at www.samplewebsite.com in the services tab'
+    >>> text = 'Grabbing her umbrella, Kate raced out of the house. Confused by her sister’s sudden change in mood, Jill stayed quiet.'
     >>> rec = TokenisationRecast(package='nltk', method='sentence')
     >>> rec.setup(text)
     >>> rec.recast()
@@ -1592,89 +1038,47 @@ class TokenisationRecast(BaseTextRecast):
     ['Grabbing her umbrella, Kate raced out of the house.', 'Confused by her sister’s sudden change in mood, Jill stayed quiet.']
     """
 
+    _name = 'TokenisationRecast'
+    # Returns lists of tokens, not text: it can only end a Pipeline.
+    _terminal = True
 
-    def __init__(self, package='nltk', method=None, verbose=0):
-        
-        if package in ['nltk', 'spacy']:
-            super().__init__(verbose=verbose)
-            self._package = package
-            self._method = method
-
-            if package == 'spacy':
-                self._sp = spacy.load('en_core_web_sm')
-        else:
+    def __init__(self, package='nltk', method='word', verbose=0):
+        _check_package(self._name, package, ('nltk', 'spacy'))
+        if method not in ('word', 'sentence'):
             raise ValueError(
-                f'Expected package either nltk or spacy, {type(package)} is not a supported package.'
+                f"TokenisationRecast: expected method 'word' or 'sentence', got {method!r}"
             )
-        self._name = 'TokenisationRecast'
+        super().__init__(verbose=verbose)
+        self._package = package
+        self._method = method
+        self.tokens = None
 
-    def __nltk_tokenize(self, text):
+    @property
+    def _label(self):
+        return f'{self._method} [package={self._package}]'
 
-        if self._method == 'word':
-            from nltk.tokenize import word_tokenize
-            return word_tokenize(text)
-        
-        if self._method == 'sentence':
-            from nltk.tokenize import sent_tokenize
-            return sent_tokenize(text)
-
-    def __spacy_tokenize(self, text):
-
-        text = self._sp(text)
-
-        if self._method == 'word':
-            return [word.text for word in text]
-        
-        if self._method == 'sentence':
-            return [sentence for sentence in text.sents]
-
-    def __base_recast(self, text):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : list of strings
-            Processed tokens
-        """
-
+    def _prepare(self):
         if self._package == 'nltk':
-            return self.__nltk_tokenize(text)
+            _ensure_nltk(('tokenizers/punkt_tab', 'punkt_tab'), ('tokenizers/punkt', 'punkt'))
+            from nltk.tokenize import sent_tokenize, word_tokenize
+            self._tokenize = word_tokenize if self._method == 'word' else sent_tokenize
+        else:
+            self._nlp = _load_spacy('en_core_web_sm')
 
-        elif self._package == 'spacy':
-            return self.__spacy_tokenize(text)
+    def _recast_text(self, text):
+        if self._package == 'nltk':
+            return self._tokenize(text)
+        doc = self._nlp(text)
+        if self._method == 'word':
+            return [token.text for token in doc]
+        return [sentence.text for sentence in doc.sents]
 
     def recast(self):
-        """Perform selected process on the setup text
-        
-        Returns
-        -------
-        ntext : list of strings
-            Processed tokens
-        """
-        super().recast()
-
-        data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-        data_tqdm.set_postfix({f'TokenisationRecast [package={self._package}, method={self._method}] process': 'remove'})
-        recast_text = [self.__base_recast(text) for text in data_tqdm]
-        return recast_text
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        ntext : list of strings
-            Processed tokens
-        """
-        self.setup(text)
-        return self.recast()
-
+        super(BaseTextRecast, self).recast()
+        self._prepare()
+        tokens = [self._recast_text(text) for text in self._progress(self.data, self._label)]
+        self.tokens = tokens
+        return tokens
 
 
 class StemmingRecast(BaseTextRecast):
@@ -1682,8 +1086,8 @@ class StemmingRecast(BaseTextRecast):
     
     Parameters
     ----------
-    package: string ('nltk', 'extract', 'extract_remove'), default='nltk'
-    method: string ('porter', 'snowball')
+    package: string ('nltk'), default='nltk'
+    method: string ('porter', 'snowball', 'lancaster'), default='porter'
     verbose: int (0, 1, -1), default=0
     
 
@@ -1712,73 +1116,39 @@ class StemmingRecast(BaseTextRecast):
     'you can have a look at our catalogu at www.samplewebsite.com in the servic tab'
     """
 
+    _name = 'StemmingRecast'
+    _methods = ('porter', 'snowball', 'lancaster')
 
     def __init__(self, package='nltk', method='porter', verbose=0):
-
-        if package in ['nltk', 'spacy']:
-            super().__init__(verbose=verbose)
-            self._package = package
-            self._method = method
-
-        else:
+        _check_package(self._name, package, ('nltk',))
+        if method not in self._methods:
             raise ValueError(
-                f'Expected package either nltk or spacy, {type(package)} is not a supported package.'
+                f'StemmingRecast: expected method to be one of {list(self._methods)}, got {method!r}'
             )
-        self._name = 'StemmingRecast'
+        super().__init__(verbose=verbose)
+        self._package = package
+        self._method = method
+        self._stemmer = None
 
-    def __base_recast(self, text):
-        """Perform selected process on the setup text
+    @property
+    def _label(self):
+        return f'stemming [method={self._method}]'
 
-        Returns
-        -------
-        ntext : string
-            Processed text
-        """
-
+    def _prepare(self):
+        if self._stemmer is not None:
+            return
         if self._method == 'porter':
             from nltk.stem.porter import PorterStemmer
-            stemmer = PorterStemmer()
-        
+            self._stemmer = PorterStemmer()
         elif self._method == 'snowball':
             from nltk.stem.snowball import SnowballStemmer
-            stemmer = SnowballStemmer('english')
+            self._stemmer = SnowballStemmer('english')
+        else:
+            from nltk.stem.lancaster import LancasterStemmer
+            self._stemmer = LancasterStemmer()
 
-        words = [stemmer.stem(word) for word in text.split()]
-        return ' '.join(words)
-
-    def recast(self):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string / list of strings
-            Processed text
-        """
-        super().recast()
-
-        data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-        data_tqdm.set_postfix({f'StemmingRecast [package={self._package}, method={self._method}] process': 'stemming'})
-        recast_text = [self.__base_recast(text) for text in data_tqdm]
-        self.data = recast_text
-        return recast_text
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        ntext : string / list of strings
-            Processed text
-        """
-        self.setup(text)
-        return self.recast()
-
+    def _recast_text(self, text):
+        return ' '.join(self._stemmer.stem(word) for word in text.split())
 
 
 class LemmatizationRecast(BaseTextRecast):
@@ -1803,98 +1173,46 @@ class LemmatizationRecast(BaseTextRecast):
     'You can have a look at our catalogue at www.samplewebsite.com in the service tab'
     """
 
+    _name = 'LemmatizationRecast'
 
     def __init__(self, package='nltk', verbose=0):
+        _check_package(self._name, package, ('nltk', 'spacy'))
+        super().__init__(verbose=verbose)
+        self._package = package
+        self._lemmatizer = None
 
-        if package in ['nltk', 'spacy']:
-            super().__init__(verbose=verbose)
-            self._package = package
+    @property
+    def _label(self):
+        return f'lemmatization [package={self._package}]'
 
-            if package == 'spacy':
-                self._sp = spacy.load('en', disable=['parser', 'ner'])
-        else:
-            raise ValueError(
-                f'Expected package either nltk or spacy, {type(package)} is not a supported package.'
-            )
-        self._name = 'LemmatizationRecast'
-
-    def __get_wordnet_pos(self, word):
+    def _prepare(self):
+        if self._lemmatizer is not None:
+            return
+        if self._package == 'spacy':
+            self._lemmatizer = _load_spacy('en_core_web_sm', ('parser', 'ner'))
+            return
+        _ensure_nltk(('corpora/wordnet', 'wordnet'))
+        _ensure_nltk(
+            ('taggers/averaged_perceptron_tagger_eng', 'averaged_perceptron_tagger_eng'),
+            ('taggers/averaged_perceptron_tagger', 'averaged_perceptron_tagger'),
+        )
         from nltk.corpus import wordnet
+        from nltk.stem import WordNetLemmatizer
+        self._wordnet_tags = {'J': wordnet.ADJ, 'N': wordnet.NOUN, 'V': wordnet.VERB, 'R': wordnet.ADV}
+        self._noun = wordnet.NOUN
+        self._lemmatizer = WordNetLemmatizer()
 
-        tag = nltk.pos_tag([word])[0][1][0].upper()
-        tag_dict = {'J': wordnet.ADJ,
-                    'N': wordnet.NOUN,
-                    'V': wordnet.VERB,
-                    'R': wordnet.ADV}
+    def _recast_text(self, text):
+        if self._package == 'spacy':
+            return ' '.join(token.lemma_ for token in self._lemmatizer(text))
 
-        return tag_dict.get(tag, wordnet.NOUN)
-
-    def __base_recast(self, text):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string
-            Processed text
-        """
-            
-        if self._package == 'nltk':
-            import nltk
-            from nltk.stem import WordNetLemmatizer
-            lemmatizer = WordNetLemmatizer()
-            text = ' '.join([lemmatizer.lemmatize(w, self.__get_wordnet_pos(w)) for w in text.split()])
-            return text
-        
-        elif self._package == 'spacy':
-            text = self.__sp(text)
-            return ' '.join([token.lemma_ for token in text])
-
-    def recast(self):
-        """Perform selected process on the setup text
-
-        Returns
-        -------
-        ntext : string / list of strings
-            Processed text
-        """
-        super().recast()
-
-        data_tqdm = tqdm(self.data, leave=self._verbose_status, disable=self._verbose)
-        data_tqdm.set_postfix({f'LemmatizationRecast [package={self._package}] process': 'lemmatization'})
-        recast_text = [self.__base_recast(text) for text in data_tqdm]
-        self.data = recast_text
-        return recast_text
-
-
-    def setup_recast(self, text):
-        """Change the input text type to supported type
-        and
-        Perform selected process on the setup text
-
-        Parameters
-        ----------
-        text : string / list of strings / pandas.core.series.Series
-
-        Returns
-        -------
-        ntext : string / list of strings
-            Processed text
-        """
-        self.setup(text)
-        return self.recast()
-
-
-
-def RecastPipeline(text, recastFuncs, **kwargs):
-    
-    rcount = len(recastFuncs) # recast count
-    tcount = len(text) # text length count
-
-    chunk_size = rcount * tcount
-    pbar = tqdm(total=chunk_size)
-
-    for rec in recastFuncs:
-        text = rec.setup_recast(text)
-        pbar.update(tcount)
-    
-    return text
+        import nltk
+        words = text.split()
+        if not words:
+            return ''
+        # Tag the whole sentence at once: faster, and the tagger sees context.
+        tagged = nltk.pos_tag(words)
+        return ' '.join(
+            self._lemmatizer.lemmatize(word, self._wordnet_tags.get(tag[:1].upper(), self._noun))
+            for word, tag in tagged
+        )

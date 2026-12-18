@@ -23,7 +23,7 @@ from .tools import (
 
 def verify_valid_ndim_text(data):
     if verify_dataframe(data):
-        if fetch_num_columns != 1:
+        if fetch_num_columns(data) != 1:
             raise ValueError(
                     f'Expected 1 column in pandas.core.DataFrame, got {fetch_num_columns(data)}'
                 )
