@@ -21,7 +21,7 @@ Swachhdata is an open-source Python package that offers simple and efficient too
 
 - **Automatic Data Type Detection**: Swachhdata intelligently detects the data type of your input, allowing you to use appropriate cleaning methods automatically. This feature eliminates the need for manual conversions and saves you valuable time.
 
-- **Multiple Backend Engines**: Swachhdata provides convenient wrapper functions for performing tasks such as lemmatization and stemming on your text data. These functions allow you to choose the background engine between NLTK, SpaCy, and Gensim, giving you flexibility in selecting the most suitable option for your specific requirements.
+- **Multiple Backend Engines**: Swachhdata provides convenient wrapper functions for performing tasks such as lemmatization and stemming on your text data. These functions allow you to choose the background engine between NLTK and spaCy, giving you flexibility in selecting the most suitable option for your specific requirements.
 
 - **Open Source and Commercially Usable**: Swachhdata is released under the MPL-2.0 license, making it open source and commercially usable. You can freely use, modify, and distribute the package in your projects, whether they are personal, academic, or commercial.
 
@@ -91,3 +91,14 @@ Thank you for choosing Swachhdata! We hope you find it helpful in cleaning and t
 ## Author-
 
 <a href="https://www.kritikseth.com/redirect" target="_parent"><img src="https://raw.githack.com/kritikseth/kritikseth/master/redirect.svg" alt="Kritik Seth"/></a>
+
+## Running the tests
+
+```
+pip install -e '.[image,test]'
+python -m spacy download en_core_web_sm
+python -m nltk.downloader stopwords wordnet punkt punkt_tab averaged_perceptron_tagger_eng
+pytest
+```
+
+Tests that need NLTK data or the spaCy model are skipped when those are not installed.

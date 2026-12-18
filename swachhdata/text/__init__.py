@@ -16,6 +16,7 @@ from .recast import (
     LemmatizationRecast,
     TokenisationRecast
 )
+from .pipeline import Pipeline
 
 __all__ = [
     'urlRecast',
@@ -33,5 +34,6 @@ __all__ = [
     'PunctuationsRecast',
     'StemmingRecast',
     'LemmatizationRecast',
-    'TokenisationRecast'
+    'TokenisationRecast',
+    'Pipeline'
 ]
